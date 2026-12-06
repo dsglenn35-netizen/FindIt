@@ -15,5 +15,6 @@
     <color name="input_bg">#2A2A2A</color>
     <color name="input_stroke">#444444</color>
     <color name="preview_bg">#333333</color>
+    <color name="error">#EF9A9A</color>
     <color name="ic_launcher_background">#3F51B5</color>
 </resources>

@@ -1,6 +1,5 @@
 package com.home.findit
 
-import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ActivityNotFoundException
@@ -14,17 +13,22 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.speech.RecognizerIntent
 import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -33,8 +37,11 @@ import android.widget.ListView
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.fragment.app.FragmentActivity
 import com.google.zxing.integration.android.IntentIntegrator
 import com.google.zxing.integration.android.IntentResult
 import org.json.JSONObject
@@ -57,7 +64,7 @@ import java.util.zip.ZipOutputStream
  * 「放哪了」主界面 v2.0
  * 最近 / 按位置 / 统计 / 同步 四个页签；语音输入；拍照；备份导入导出；移动历史；分享；大图查看；局域网双设备同步
  */
-class MainActivity : Activity() {
+class MainActivity : FragmentActivity() {
 
     private enum class Tab { RECENT, GROUP, STATS, SYNC }
 
@@ -105,6 +112,15 @@ class MainActivity : Activity() {
     private var voiceTarget: EditText? = null
     private var previewingThumb: Bitmap? = null
 
+    // ---------- 应用锁状态 ----------
+    private var unlocked = false
+    private var lockOverlay: View? = null
+    private var backgroundAt = 0L // 上次离开前台的时刻（elapsedRealtime）
+    private var externalFlow = 0 // 正在外部界面（相机/图库/语音/扫码/导入）中，返回时不锁屏
+    private var wrongAttempts = 0
+    private var lockCooldownUntil = 0L
+    private val trackedDialogs = ArrayList<Dialog>()
+
     private var appResumed = false
     private val syncHandler = Handler(Looper.getMainLooper())
     private val syncRunnable = object : Runnable {
@@ -127,6 +143,11 @@ class MainActivity : Activity() {
         private const val REQ_CAMERA_PERM = 1006
         private const val AUTHORITY = "com.home.findit.fileprovider"
         private const val SYNC_PORT = 8888
+
+        // 应用锁：离开前台超过该时长，回来需重新解锁（短时间切走不打断）
+        private const val LOCK_GRACE_MS = 30_000L
+        private const val MAX_ATTEMPTS = 5
+        private const val LOCK_COOLDOWN_MS = 30_000L
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -204,12 +225,29 @@ class MainActivity : Activity() {
         appResumed = true
         updateHostUi() // 反映前台服务实际运行状态
         syncHandler.postDelayed(syncRunnable, 30_000)
+        maybeLockScreen()
     }
 
     override fun onPause() {
         super.onPause()
         appResumed = false
         syncHandler.removeCallbacks(syncRunnable)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 离开前台即视为锁定；回来时按离开时长决定是否弹锁屏
+        if (AppLock.isEnabled(this)) {
+            unlocked = false
+            backgroundAt = SystemClock.elapsedRealtime()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // 锁屏状态下禁止返回键绕过
+        if (lockOverlay != null) return
+        super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -288,35 +326,37 @@ class MainActivity : Activity() {
             setTextSize(14f)
             inputType = android.text.InputType.TYPE_CLASS_TEXT
         }
-        AlertDialog.Builder(this)
-            .setTitle("添加常用位置")
-            .setView(input)
-            .setPositiveButton("添加") { _, _ ->
-                val n = input.text.toString().trim()
-                when {
-                    n.isEmpty() -> toast("名称不能为空")
-                    !db.addLocation(n) -> toast("该位置已存在")
-                    else -> {
-                        buildChips()
-                        toast("已添加「$n」，点它即可填入位置")
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("添加常用位置")
+                .setView(input)
+                .setPositiveButton("添加") { _, _ ->
+                    val n = input.text.toString().trim()
+                    when {
+                        n.isEmpty() -> toast("名称不能为空")
+                        !db.addLocation(n) -> toast("该位置已存在")
+                        else -> {
+                            buildChips()
+                            toast("已添加「$n」，点它即可填入位置")
+                        }
                     }
                 }
-            }
-            .setNegativeButton("取消", null)
-            .show()
+                .setNegativeButton("取消", null)
+        )
     }
 
     private fun manageLocationDialog(loc: String) {
         val opts = arrayOf("重命名", "删除")
-        AlertDialog.Builder(this)
-            .setTitle("「$loc」")
-            .setItems(opts) { _, which ->
-                when (which) {
-                    0 -> renameLocationDialog(loc)
-                    1 -> confirmDeleteLocation(loc)
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("「$loc」")
+                .setItems(opts) { _, which ->
+                    when (which) {
+                        0 -> renameLocationDialog(loc)
+                        1 -> confirmDeleteLocation(loc)
+                    }
                 }
-            }
-            .show()
+        )
     }
 
     private fun renameLocationDialog(old: String) {
@@ -325,35 +365,37 @@ class MainActivity : Activity() {
             setTextSize(14f)
             setSelection(old.length)
         }
-        AlertDialog.Builder(this)
-            .setTitle("重命名位置")
-            .setView(input)
-            .setPositiveButton("保存") { _, _ ->
-                val n = input.text.toString().trim()
-                if (n.isEmpty()) {
-                    toast("名称不能为空")
-                } else {
-                    db.renameLocation(old, n)
-                    buildChips()
-                    refresh()
-                    toast("已重命名为「$n」")
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("重命名位置")
+                .setView(input)
+                .setPositiveButton("保存") { _, _ ->
+                    val n = input.text.toString().trim()
+                    if (n.isEmpty()) {
+                        toast("名称不能为空")
+                    } else {
+                        db.renameLocation(old, n)
+                        buildChips()
+                        refresh()
+                        toast("已重命名为「$n」")
+                    }
                 }
-            }
-            .setNegativeButton("取消", null)
-            .show()
+                .setNegativeButton("取消", null)
+        )
     }
 
     private fun confirmDeleteLocation(loc: String) {
-        AlertDialog.Builder(this)
-            .setTitle("删除位置")
-            .setMessage("从常用位置中删除「$loc」？（已有记录不受影响）")
-            .setPositiveButton("删除") { _, _ ->
-                db.deleteLocation(loc)
-                buildChips()
-                toast("已删除")
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("删除位置")
+                .setMessage("从常用位置中删除「$loc」？（已有记录不受影响）")
+                .setPositiveButton("删除") { _, _ ->
+                    db.deleteLocation(loc)
+                    buildChips()
+                    toast("已删除")
+                }
+                .setNegativeButton("取消", null)
+        )
     }
 
     // ---------- 搜索 ----------
@@ -585,6 +627,7 @@ class MainActivity : Activity() {
             intent.addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
+            externalFlow++
             startActivityForResult(intent, REQ_CAMERA)
         } catch (e: Exception) {
             toast("无法打开相机：${e.message}")
@@ -598,6 +641,7 @@ class MainActivity : Activity() {
                 type = "image/*"
                 addCategory(Intent.CATEGORY_OPENABLE)
             }
+            externalFlow++
             startActivityForResult(Intent.createChooser(intent, "从图库选择照片"), REQ_GALLERY)
         } catch (e: Exception) {
             toast("无法打开图库：${e.message}")
@@ -615,6 +659,7 @@ class MainActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
         }
         try {
+            externalFlow++
             startActivityForResult(intent, REQ_SPEECH)
         } catch (e: ActivityNotFoundException) {
             voiceTarget = null
@@ -628,10 +673,12 @@ class MainActivity : Activity() {
         val pm = PopupMenu(this, anchor)
         pm.menu.add(0, 1, 0, "导出备份")
         pm.menu.add(0, 2, 0, "导入备份")
+        pm.menu.add(0, 3, 1, if (AppLock.isEnabled(this)) "应用锁：已开启" else "应用锁：未开启")
         pm.setOnMenuItemClickListener { mi ->
             when (mi.itemId) {
                 1 -> exportBackup()
                 2 -> importBackup()
+                3 -> showAppLockSettings()
             }
             true
         }
@@ -705,6 +752,7 @@ class MainActivity : Activity() {
             addCategory(Intent.CATEGORY_OPENABLE)
         }
         try {
+            externalFlow++
             startActivityForResult(Intent.createChooser(intent, "选择备份文件"), REQ_IMPORT)
         } catch (e: Exception) {
             toast("无法打开文件选择器")
@@ -721,20 +769,21 @@ class MainActivity : Activity() {
                 return
             }
             input.use { i -> FileOutputStream(tmp).use { i.copyTo(it) } }
-            AlertDialog.Builder(this)
-                .setTitle("导入备份")
-                .setMessage("导入将覆盖当前全部记录，确定继续吗？")
-                .setPositiveButton("导入") { _, _ ->
-                    if (restoreBackup(tmp)) {
-                        buildChips()
-                        refresh()
-                        toast("导入成功")
-                    } else {
-                        toast("导入失败：文件格式不正确")
+            showTracked(
+                AlertDialog.Builder(this)
+                    .setTitle("导入备份")
+                    .setMessage("导入将覆盖当前全部记录，确定继续吗？")
+                    .setPositiveButton("导入") { _, _ ->
+                        if (restoreBackup(tmp)) {
+                            buildChips()
+                            refresh()
+                            toast("导入成功")
+                        } else {
+                            toast("导入失败：文件格式不正确")
+                        }
                     }
-                }
-                .setNegativeButton("取消", null)
-                .show()
+                    .setNegativeButton("取消", null)
+            )
         } catch (e: Exception) {
             toast("导入失败：${e.message}")
         }
@@ -817,6 +866,7 @@ class MainActivity : Activity() {
         val bmp = PhotoUtils.loadFull(file.absolutePath)
         if (bmp != null) img.setImageBitmap(bmp)
         dialog.setContentView(img)
+        trackDialog(dialog)
         dialog.show()
     }
 
@@ -910,7 +960,9 @@ class MainActivity : Activity() {
             editingRemovePhoto = true
             refreshDialogPhoto()
         }
+        trackedDialogs.add(dialog)
         dialog.setOnDismissListener {
+            trackedDialogs.remove(dialog)
             // 取消关闭：丢弃暂存的新照片文件，避免产生孤儿文件
             if (!applied) {
                 editingNewPhoto?.let { PhotoFiles.resolve(this, it)?.delete() }
@@ -925,8 +977,9 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete(item: Item) {
-        AlertDialog.Builder(this)
-            .setTitle("删除记录")
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("删除记录")
             .setMessage("确定删除「${item.name}」吗？\n（已同步到其他设备的话，下次同步也会一并删除）")
             .setPositiveButton("删除") { _, _ ->
                 db.delete(item.id)
@@ -934,7 +987,7 @@ class MainActivity : Activity() {
                 toast("已删除")
             }
             .setNegativeButton("取消", null)
-            .show()
+        )
     }
 
     // ---------- 同步（主机/客户端） ----------
@@ -983,6 +1036,7 @@ class MainActivity : Activity() {
 
     private fun scanQr() = ensureCameraPermission {
         try {
+            externalFlow++
             IntentIntegrator(this).initiateScan()
         } catch (e: Exception) {
             toast("无法启动扫码：${e.message}")
@@ -1042,6 +1096,8 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        // 从外部界面（相机/图库/语音/扫码/导入）返回：不再计为"离开前台"
+        if (externalFlow > 0) externalFlow--
 
         // zxing 扫码结果
         val scanResult: IntentResult? = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
@@ -1181,6 +1237,304 @@ class MainActivity : Activity() {
         previewingThumb?.let { photoPreview.setImageBitmap(it) }
         photoPreview.visibility = View.VISIBLE
         btnRemovePreview.visibility = View.VISIBLE
+    }
+
+    // ---------- 应用锁 ----------
+
+    /** 需要时弹出锁屏：冷启动必锁；离开前台超过宽限时长也会锁 */
+    private fun maybeLockScreen() {
+        if (!AppLock.isEnabled(this) || unlocked) return
+        if (lockOverlay != null) return
+        val away = if (backgroundAt == 0L) Long.MAX_VALUE else SystemClock.elapsedRealtime() - backgroundAt
+        // 正在外部界面（相机等）或只是短暂切走：视为已解锁，不打断
+        if (externalFlow > 0 || away <= LOCK_GRACE_MS) {
+            unlocked = true
+            return
+        }
+        showLockScreen()
+    }
+
+    private fun showLockScreen() {
+        if (lockOverlay != null) return
+        dismissAllDialogs()
+        hideKeyboard()
+        val view = LayoutInflater.from(this).inflate(R.layout.lock_view, null)
+        val pw = view.findViewById<EditText>(R.id.lockPassword)
+        val error = view.findViewById<TextView>(R.id.lockError)
+        val btnUnlock = view.findViewById<Button>(R.id.btnUnlock)
+        val btnFingerprint = view.findViewById<Button>(R.id.btnFingerprint)
+        val forget = view.findViewById<TextView>(R.id.lockForget)
+
+        btnUnlock.setOnClickListener { attemptUnlock(pw, error) }
+        pw.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                attemptUnlock(pw, error)
+                true
+            } else false
+        }
+        if (AppLock.isBiometricEnabled(this) && biometricAvailable()) {
+            btnFingerprint.visibility = View.VISIBLE
+            btnFingerprint.setOnClickListener { showBiometricPrompt { unlockSuccessfully() } }
+            // 弹锁屏后自动拉起指纹
+            syncHandler.postDelayed({
+                if (lockOverlay != null) showBiometricPrompt { unlockSuccessfully() }
+            }, 350)
+        }
+        forget.setOnClickListener { showForgotPasswordDialog() }
+
+        addContentView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        lockOverlay = view
+        pw.requestFocus()
+        syncHandler.postDelayed({
+            if (lockOverlay != null) {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(pw, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }, 200)
+    }
+
+    private fun attemptUnlock(pw: EditText, error: TextView) {
+        val now = SystemClock.elapsedRealtime()
+        if (now < lockCooldownUntil) {
+            val secs = ((lockCooldownUntil - now) / 1000 + 1).toInt()
+            error.text = "尝试次数过多，请 $secs 秒后再试"
+            error.visibility = View.VISIBLE
+            return
+        }
+        if (AppLock.verify(this, pw.text.toString())) {
+            wrongAttempts = 0
+            error.visibility = View.GONE
+            unlockSuccessfully()
+        } else {
+            wrongAttempts++
+            pw.text.clear()
+            if (wrongAttempts >= MAX_ATTEMPTS) {
+                wrongAttempts = 0
+                lockCooldownUntil = now + LOCK_COOLDOWN_MS
+                error.text = "密码错误次数过多，请 30 秒后再试"
+            } else {
+                error.text = "密码错误，还可尝试 ${MAX_ATTEMPTS - wrongAttempts} 次"
+            }
+            error.visibility = View.VISIBLE
+        }
+    }
+
+    private fun unlockSuccessfully() {
+        lockOverlay?.let { v -> (v.parent as? ViewGroup)?.removeView(v) }
+        lockOverlay = null
+        unlocked = true
+        backgroundAt = SystemClock.elapsedRealtime()
+        hideKeyboard()
+    }
+
+    private fun showForgotPasswordDialog() {
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("忘记密码")
+            .setMessage("密码无法找回。可以清除本机全部数据（记录、照片、同步设置）后重新设置密码。\n\n建议先在另一台设备上同步一份记录，或确认有备份。")
+            .setPositiveButton("清除数据并重置") { _, _ -> wipeAndReset() }
+            .setNegativeButton("取消", null)
+        )
+    }
+
+    private fun wipeAndReset() {
+        stopService(Intent(this, SyncHostService::class.java))
+        try {
+            db.close()
+        } catch (e: Exception) {
+            // ignore
+        }
+        deleteDatabase("findit.db")
+        File(filesDir, "photos").deleteRecursively()
+        getSharedPreferences("sync_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+        getSharedPreferences("ui_prefs", Context.MODE_PRIVATE).edit().clear().apply()
+        AppLock.disable(this)
+        toast("已清除数据，正在重启…")
+        finishAffinity()
+        startActivity(
+            Intent(this, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            )
+        )
+    }
+
+    private fun showAppLockSettings() {
+        if (!AppLock.isEnabled(this)) {
+            promptSetPassword()
+            return
+        }
+        val biometricLabel = if (AppLock.isBiometricEnabled(this)) "指纹解锁：已开启" else "指纹解锁：未开启"
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("应用锁")
+                .setItems(arrayOf("修改密码", biometricLabel, "关闭应用锁")) { _, which ->
+                    when (which) {
+                        0 -> askPassword("修改密码") { promptSetPassword() }
+                        1 -> toggleBiometric()
+                        2 -> askPassword("关闭应用锁") {
+                            AppLock.disable(this)
+                            toast("应用锁已关闭")
+                        }
+                    }
+                }
+        )
+    }
+
+    /** 要求输入当前密码，验证通过后执行下一步 */
+    private fun askPassword(title: String, onOk: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = "请输入当前密码"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextSize(15f)
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(container)
+            .setPositiveButton("确定", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (AppLock.verify(this, input.text.toString())) {
+                    dialog.dismiss()
+                    onOk()
+                } else {
+                    input.error = "密码错误"
+                }
+            }
+        }
+        trackDialog(dialog)
+        dialog.show()
+    }
+
+    private fun promptSetPassword() {
+        val pw = EditText(this).apply {
+            hint = "设置密码（至少 ${AppLock.MIN_LENGTH} 位）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextSize(15f)
+        }
+        val confirm = EditText(this).apply {
+            hint = "再次输入密码"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextSize(15f)
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(pw)
+            addView(confirm, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) })
+        }
+        val wasEnabled = AppLock.isEnabled(this)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (wasEnabled) "修改密码" else "开启应用锁")
+            .setView(container)
+            .setPositiveButton("确定", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val a = pw.text.toString()
+                val b = confirm.text.toString()
+                when {
+                    a.length < AppLock.MIN_LENGTH -> pw.error = "密码至少 ${AppLock.MIN_LENGTH} 位"
+                    a != b -> confirm.error = "两次输入不一致"
+                    else -> {
+                        AppLock.setPassword(this, a)
+                        dialog.dismiss()
+                        toast(if (wasEnabled) "密码已修改" else "应用锁已开启，下次进入需解锁")
+                        if (!wasEnabled && !AppLock.isBiometricEnabled(this)) offerBiometric()
+                    }
+                }
+            }
+        }
+        trackDialog(dialog)
+        dialog.show()
+    }
+
+    private fun toggleBiometric() {
+        if (!biometricAvailable()) {
+            toast("本机不支持指纹，或尚未在系统中录入指纹")
+            return
+        }
+        val on = !AppLock.isBiometricEnabled(this)
+        AppLock.setBiometricEnabled(this, on)
+        toast(if (on) "已开启指纹解锁" else "已关闭指纹解锁")
+    }
+
+    private fun offerBiometric() {
+        if (!biometricAvailable()) return
+        showTracked(
+            AlertDialog.Builder(this)
+                .setTitle("启用指纹解锁？")
+                .setMessage("开启后用指纹即可快速解锁，也可随时在菜单「应用锁」里开关。")
+                .setPositiveButton("启用") { _, _ ->
+                    AppLock.setBiometricEnabled(this, true)
+                    toast("已开启指纹解锁")
+                }
+                .setNegativeButton("暂不", null)
+        )
+    }
+
+    private fun biometricAvailable(): Boolean =
+        BiometricManager.from(this)
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) == BiometricManager.BIOMETRIC_SUCCESS
+
+    private fun showBiometricPrompt(onSuccess: () -> Unit) {
+        if (!biometricAvailable()) {
+            toast("指纹不可用，请输入密码")
+            return
+        }
+        try {
+            val prompt = BiometricPrompt(
+                this, ContextCompat.getMainExecutor(this),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        onSuccess()
+                    }
+                }
+            )
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("解锁「放哪了」")
+                .setSubtitle("使用指纹解锁")
+                .setNegativeButtonText("改用密码")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                .setConfirmationRequired(false)
+                .build()
+            prompt.authenticate(info)
+        } catch (e: Exception) {
+            toast("指纹解锁不可用，请输入密码")
+        }
+    }
+
+    /** 记录弹窗，便于锁屏时收起（防止锁屏后仍有浮层可操作） */
+    private fun trackDialog(dialog: Dialog) {
+        trackedDialogs.add(dialog)
+        dialog.setOnDismissListener { trackedDialogs.remove(dialog) }
+    }
+
+    private fun showTracked(builder: AlertDialog.Builder): AlertDialog {
+        val dialog = builder.create()
+        trackDialog(dialog)
+        dialog.show()
+        return dialog
+    }
+
+    private fun dismissAllDialogs() {
+        for (d in ArrayList(trackedDialogs)) {
+            try {
+                d.dismiss()
+            } catch (e: Exception) {
+                // ignore
+            }
+        }
+        trackedDialogs.clear()
     }
 
     // ---------- 工具 ----------

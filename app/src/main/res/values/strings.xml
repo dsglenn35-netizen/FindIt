@@ -46,4 +46,12 @@
     <!-- 编辑对话框 -->
     <string name="btn_retake">📷 重拍照片</string>
     <string name="btn_delete_photo">🗑 删除照片</string>
+
+    <!-- 应用锁 -->
+    <string name="lock_title">「放哪了」已锁定</string>
+    <string name="lock_subtitle">输入密码解锁</string>
+    <string name="lock_hint">请输入密码</string>
+    <string name="lock_unlock">解锁</string>
+    <string name="lock_fingerprint">👆 指纹解锁</string>
+    <string name="lock_forget">忘记密码？</string>
 </resources>
