@@ -23,13 +23,17 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # 说明：android-actions/setup-android@v3 内部执行 `sdkmanager tools`，
+      # 而 Google 已下线 "tools" 包导致该 action 必然失败。
+      # ubuntu-latest 运行器已预装 Android SDK（ANDROID_HOME），这里直接补装所需包即可。
       - name: Install SDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT"
+          SDKM=$(ls -d "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          [ -z "$SDKM" ] && SDKM=sdkmanager
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
       # 若在仓库 Settings→Secrets 配置了 KEYSTORE_BASE64、KEYSTORE_PASSWORD，
       # 则启用正式签名；否则 release 自动退回 debug 签名（可直接安装自用）
